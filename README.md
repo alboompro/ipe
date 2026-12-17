@@ -171,6 +171,22 @@ $ ./ipe -config config.yml
 - **Connection Pooling**: The Redis client handles connection pooling automatically
 - **Data Expiration**: Connection and subscription metadata expires after 24 hours of inactivity
 
+# Observability
+
+Ipê serves an internal panel on port 9090. It shows which channels are open, who is connected, where each message was delivered, and recent errors. The view is cluster-wide because it reads Redis, so port-forwarding to any pod is enough.
+
+The Kubernetes Service does not expose this port.
+
+```console
+$ kubectl -n realtime port-forward deploy/ipe 9090:9090
+```
+
+Then open http://127.0.0.1:9090.
+
+`OBSERVE_ENABLED=false` turns the listener off. `OBSERVE_ADDR` changes the bind address (default `:9090`). Message bodies are kept as a 180-character preview. The trail holds about the last 1000 messages, and the error list holds 200.
+
+For local UI work, run the dashboard dev server from `dashboard/` (`npm run dev`). It proxies `/api` to `127.0.0.1:9090`.
+
 ## Libraries
 
 ### Client javascript library

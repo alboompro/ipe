@@ -13,6 +13,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,6 +31,14 @@ type Client struct {
 	instanceID string
 	ctx        context.Context
 	isCluster  bool
+
+	// stop ends the telemetry goroutine. closeOnce closes it a single time.
+	stop          chan struct{}
+	closeOnce     sync.Once
+	telemetryOnce sync.Once
+	msgCh         chan RecordedMessage
+	errCh         chan RecordedError
+	dropped       atomic.Int64
 }
 
 // ConnectionMetadata stores connection information in Redis
@@ -163,6 +173,7 @@ func NewClient() (*Client, error) {
 		instanceID: instanceID,
 		ctx:        ctx,
 		isCluster:  clusterMode,
+		stop:       make(chan struct{}),
 	}, nil
 }
 
@@ -178,7 +189,7 @@ func (c *Client) IsCluster() bool {
 
 // RegisterConnection registers a connection in Redis
 func (c *Client) RegisterConnection(appID, socketID string) error {
-	key := fmt.Sprintf("ipe:app:%s:connection:%s", appID, socketID)
+	key := appConnectionKey(appID, socketID)
 	metadata := ConnectionMetadata{
 		InstanceID: c.instanceID,
 		SocketID:   socketID,
@@ -197,16 +208,31 @@ func (c *Client) RegisterConnection(appID, socketID string) error {
 		return fmt.Errorf("failed to register connection: %w", err)
 	}
 
+	indexKey := appConnectionsKey(appID)
+	if err = c.rdb.SAdd(c.ctx, indexKey, socketID).Err(); err != nil {
+		return fmt.Errorf("failed to index connection: %w", err)
+	}
+	if err = c.rdb.Expire(c.ctx, indexKey, 24*time.Hour).Err(); err != nil {
+		return fmt.Errorf("failed to expire connection index: %w", err)
+	}
+
 	logger.Debug("Registered connection in Redis", zap.String("app_id", appID), zap.String("socket_id", socketID))
 	return nil
 }
 
 // UnregisterConnection removes a connection from Redis
 func (c *Client) UnregisterConnection(appID, socketID string) error {
-	key := fmt.Sprintf("ipe:app:%s:connection:%s", appID, socketID)
+	key := appConnectionKey(appID, socketID)
 	err := c.rdb.Del(c.ctx, key).Err()
 	if err != nil {
 		return fmt.Errorf("failed to unregister connection: %w", err)
+	}
+
+	if err = c.rdb.SRem(c.ctx, appConnectionsKey(appID), socketID).Err(); err != nil {
+		return fmt.Errorf("failed to remove connection index: %w", err)
+	}
+	if err = c.rdb.Del(c.ctx, appSocketChannelsKey(appID, socketID)).Err(); err != nil {
+		return fmt.Errorf("failed to delete socket channels: %w", err)
 	}
 
 	logger.Debug("Unregistered connection from Redis", zap.String("app_id", appID), zap.String("socket_id", socketID))
@@ -264,21 +290,64 @@ func (c *Client) SubscribeToChannel(appID, channelID, socketID, channelData stri
 	// Set expiration on the subscriptions set
 	c.rdb.Expire(c.ctx, subscriptionsKey, 24*time.Hour)
 
+	channelsKey := appChannelsKey(appID)
+	if err = c.rdb.SAdd(c.ctx, channelsKey, channelID).Err(); err != nil {
+		return fmt.Errorf("failed to index channel: %w", err)
+	}
+	if err = c.rdb.Expire(c.ctx, channelsKey, 24*time.Hour).Err(); err != nil {
+		return fmt.Errorf("failed to expire channel index: %w", err)
+	}
+
+	socketKey := appSocketChannelsKey(appID, socketID)
+	if err = c.rdb.SAdd(c.ctx, socketKey, channelID).Err(); err != nil {
+		return fmt.Errorf("failed to index socket channel: %w", err)
+	}
+	if err = c.rdb.Expire(c.ctx, socketKey, 24*time.Hour).Err(); err != nil {
+		return fmt.Errorf("failed to expire socket channels: %w", err)
+	}
+
 	logger.Debug("Subscribed to channel in Redis", zap.String("app_id", appID), zap.String("channel_id", channelID), zap.String("socket_id", socketID))
 	return nil
 }
 
 // UnsubscribeFromChannel removes a subscription from a channel in Redis
 func (c *Client) UnsubscribeFromChannel(appID, channelID, socketID string) error {
-	subscriptionsKey := fmt.Sprintf("ipe:app:%s:channel:%s:subscriptions", appID, channelID)
+	subscriptionsKey := appSubscriptionsKey(appID, channelID)
 	err := c.rdb.SRem(c.ctx, subscriptionsKey, socketID).Err()
 	if err != nil {
 		return fmt.Errorf("failed to remove subscription: %w", err)
 	}
 
 	// Remove subscription metadata
-	metadataKey := fmt.Sprintf("ipe:app:%s:channel:%s:subscription:%s", appID, channelID, socketID)
+	metadataKey := appSubscriptionKey(appID, channelID, socketID)
 	c.rdb.Del(c.ctx, metadataKey)
+
+	socketKey := appSocketChannelsKey(appID, socketID)
+	if err = c.rdb.SRem(c.ctx, socketKey, channelID).Err(); err != nil {
+		return fmt.Errorf("failed to remove socket channel: %w", err)
+	}
+	socketCount, err := c.rdb.SCard(c.ctx, socketKey).Result()
+	if err != nil {
+		return fmt.Errorf("failed to count socket channels: %w", err)
+	}
+	if socketCount == 0 {
+		if err = c.rdb.Del(c.ctx, socketKey).Err(); err != nil {
+			return fmt.Errorf("failed to delete socket channels: %w", err)
+		}
+	}
+
+	subCount, err := c.rdb.SCard(c.ctx, subscriptionsKey).Result()
+	if err != nil {
+		return fmt.Errorf("failed to count channel subscriptions: %w", err)
+	}
+	if subCount == 0 {
+		if err = c.rdb.SRem(c.ctx, appChannelsKey(appID), channelID).Err(); err != nil {
+			return fmt.Errorf("failed to remove channel index: %w", err)
+		}
+		if err = c.rdb.Del(c.ctx, subscriptionsKey).Err(); err != nil {
+			return fmt.Errorf("failed to delete channel subscriptions: %w", err)
+		}
+	}
 
 	logger.Debug("Unsubscribed from channel in Redis", zap.String("app_id", appID), zap.String("channel_id", channelID), zap.String("socket_id", socketID))
 	return nil
@@ -440,8 +509,11 @@ func (c *Client) GetPresenceData(appID, channelID string) (map[string]string, er
 	return data, nil
 }
 
-// Close closes the Redis client
+// Close stops telemetry writes and closes the Redis client.
 func (c *Client) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.stop)
+	})
 	return c.rdb.Close()
 }
 

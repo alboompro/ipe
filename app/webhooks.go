@@ -210,7 +210,12 @@ func triggerHook(ctx context.Context, a *Application, event hookEvent) error {
 		if err != nil {
 			logger.Error("Failed to post webhook event", zap.Error(err), zap.String("event_name", event.Name))
 		} else {
-			logger.LogChannelEvent(event.Channel, string(js), fmt.Sprintf("Webhook %s sent successfully", event.Name), resp.StatusCode >= 200 && resp.StatusCode < 300)
+			delivered := resp.StatusCode >= 200 && resp.StatusCode < 300
+			message := fmt.Sprintf("Webhook %s sent successfully", event.Name)
+			if !delivered {
+				message = fmt.Sprintf("Webhook %s failed with status %d", event.Name, resp.StatusCode)
+			}
+			logger.LogChannelEvent(event.Channel, string(js), message, delivered)
 		}
 
 		// Successfully terminated

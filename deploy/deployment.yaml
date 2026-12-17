@@ -26,6 +26,10 @@ spec:
           name: http
         - containerPort: 4433
           name: https
+        # Observability panel. This port is not on the Service; reach it
+        # with kubectl port-forward only.
+        - containerPort: 9090
+          name: observe
         envFrom:
         - configMapRef:
             name: ${APP_NAME}-env

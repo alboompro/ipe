@@ -6,6 +6,7 @@
 package ipe
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"ipe/app"
 	"ipe/config"
 	"ipe/logger"
+	"ipe/observe"
 	"ipe/redis"
 	"ipe/storage"
 	"ipe/websockets"
@@ -59,6 +61,18 @@ func Start(filename string) {
 	// The connection will be closed when the process exits
 
 	logger.Info("Redis client initialized", zap.String("instance_id", redisClient.GetInstanceID()))
+
+	logger.SetErrorSink(func(ev logger.ErrorEvent) {
+		redisClient.RecordError(redis.RecordedError{
+			Timestamp:  ev.Timestamp,
+			Message:    ev.Message,
+			AppID:      ev.AppID,
+			Channel:    ev.Channel,
+			SocketID:   ev.SocketID,
+			InstanceID: redisClient.GetInstanceID(),
+			Error:      ev.Error,
+		})
+	})
 
 	// Using a in memory database
 	inMemoryStorage := storage.NewInMemory()
@@ -123,6 +137,22 @@ func Start(filename string) {
 				// The WebSocket handler manages its own timeouts via ping/pong
 			}
 			logger.Fatal("HTTPS server failed", zap.Error(server.ListenAndServeTLS(conf.SSL.CertFile, conf.SSL.KeyFile)))
+		}()
+	}
+
+	if enabled, addr := observe.Enabled(); enabled {
+		observeApps := make([]observe.App, 0, len(conf.Apps))
+		for _, a := range conf.Apps {
+			observeApps = append(observeApps, observe.App{
+				AppID: a.AppID,
+				Name:  a.Name,
+			})
+		}
+		go func() {
+			logger.Info("Starting observe service", zap.String("host", addr))
+			if err := observe.ListenAndServe(addr, observe.NewRedisStore(redisClient), observeApps); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("Observe server failed", zap.Error(err))
+			}
 		}()
 	}
 

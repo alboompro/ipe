@@ -6,11 +6,42 @@
 package logger
 
 import (
+	"sync/atomic"
+	"time"
+
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
+const maxLoggedRunes = 500
+
 var globalLogger *zap.Logger
+
+// errorSinkValue holds *errorSinkHolder. A nil interface must not be stored.
+var errorSinkValue atomic.Value
+
+type errorSinkHolder struct {
+	sink ErrorSink
+}
+
+// ErrorEvent is a captured error log without the stack trace.
+type ErrorEvent struct {
+	Timestamp time.Time
+	Message   string
+	AppID     string
+	Channel   string
+	SocketID  string
+	Error     string
+}
+
+// ErrorSink receives error logs captured by the process logger.
+type ErrorSink func(ErrorEvent)
+
+// SetErrorSink registers a callback for Error-level log events.
+// A nil sink disables capture.
+func SetErrorSink(sink ErrorSink) {
+	errorSinkValue.Store(&errorSinkHolder{sink: sink})
+}
 
 // Init initializes the global logger
 func Init() error {
@@ -22,7 +53,9 @@ func Init() error {
 	config.EncoderConfig.CallerKey = "caller"
 	config.EncoderConfig.EncodeCaller = zapcore.ShortCallerEncoder
 
-	logger, err := config.Build()
+	logger, err := config.Build(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+		return zapcore.NewTee(core, errorSinkCore{})
+	}))
 	if err != nil {
 		return err
 	}
@@ -88,4 +121,103 @@ func Warn(msg string, fields ...zap.Field) {
 // Fatal logs a fatal message and exits
 func Fatal(msg string, fields ...zap.Field) {
 	GetLogger().Fatal(msg, fields...)
+}
+
+// errorSinkCore tees Error and above into the sink registered with SetErrorSink.
+// With does not accumulate fields; those stay on the production core.
+type errorSinkCore struct{}
+
+func (errorSinkCore) Enabled(level zapcore.Level) bool {
+	return level >= zapcore.ErrorLevel
+}
+
+func (c errorSinkCore) With([]zapcore.Field) zapcore.Core {
+	return c
+}
+
+func (c errorSinkCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if c.Enabled(ent.Level) {
+		return ce.AddCore(ent, c)
+	}
+	return ce
+}
+
+func (errorSinkCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	sink := loadErrorSink()
+	if sink == nil {
+		return nil
+	}
+
+	enc := zapcore.NewMapObjectEncoder()
+	for _, field := range fields {
+		field.AddTo(enc)
+	}
+
+	channel := loggedString(enc.Fields, "channel")
+	if channel == "" {
+		channel = loggedString(enc.Fields, "channel_id")
+	}
+	sink(ErrorEvent{
+		Timestamp: ent.Time,
+		Message:   capLoggedRunes(ent.Message, maxLoggedRunes),
+		AppID:     loggedString(enc.Fields, "app_id"),
+		Channel:   channel,
+		SocketID:  loggedString(enc.Fields, "socket_id"),
+		Error:     capLoggedRunes(loggedError(enc.Fields["error"]), maxLoggedRunes),
+	})
+	return nil
+}
+
+func (errorSinkCore) Sync() error {
+	return nil
+}
+
+func loadErrorSink() ErrorSink {
+	value := errorSinkValue.Load()
+	if value == nil {
+		return nil
+	}
+	holder, ok := value.(*errorSinkHolder)
+	if !ok || holder == nil {
+		return nil
+	}
+	return holder.sink
+}
+
+func loggedString(fields map[string]interface{}, key string) string {
+	if fields == nil {
+		return ""
+	}
+	switch v := fields[key].(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	default:
+		return ""
+	}
+}
+
+func loggedError(v interface{}) string {
+	switch e := v.(type) {
+	case string:
+		return e
+	case error:
+		return e.Error()
+	case []byte:
+		return string(e)
+	default:
+		return ""
+	}
+}
+
+func capLoggedRunes(s string, maxLen int) string {
+	if maxLen <= 0 || s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen])
 }

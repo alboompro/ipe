@@ -10,7 +10,10 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	redisv9 "github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -20,6 +23,7 @@ import (
 	"ipe/logger"
 	"ipe/redis"
 	"ipe/subscription"
+	"ipe/utils"
 )
 
 // Application represents a Pusher application
@@ -430,49 +434,158 @@ func (a *Application) Publish(c *channel.Channel, event events.Raw, ignore strin
 		logger.Error("Failed to publish to local connections", zap.Error(err), zap.String("channel_id", c.ID))
 	}
 
-	// If Redis is available, publish to Redis Pub/Sub for cross-instance distribution
-	if a.redisClient != nil {
-		// Get all subscribers from Redis (including remote instances)
-		allSubscribers, redisErr := a.redisClient.GetChannelSubscriptions(a.AppID, c.ID)
-		if redisErr != nil {
-			logger.Error("Failed to get channel subscriptions from Redis", zap.Error(redisErr), zap.String("channel_id", c.ID))
-		} else {
-			// Check if there are subscribers on other instances
-			hasRemoteSubscribers := false
-			for _, socketID := range allSubscribers {
-				instanceID, instanceErr := a.redisClient.GetConnectionInstance(a.AppID, socketID)
-				if instanceErr == nil && instanceID != a.redisClient.GetInstanceID() {
-					hasRemoteSubscribers = true
-					break
-				}
-			}
+	if a.redisClient == nil {
+		return err
+	}
 
-			// Publish to Redis Pub/Sub if there are remote subscribers
-			if hasRemoteSubscribers {
-				eventData, marshalErr := event.Data.MarshalJSON()
-				if marshalErr != nil {
-					logger.Error("Failed to marshal event data", zap.Error(marshalErr))
+	// If Redis is available, publish to Redis Pub/Sub for cross-instance distribution.
+	var fanoutErr error
+	remoteFanout := false
+	allSubscribers, subsErr := a.redisClient.GetChannelSubscriptions(a.AppID, c.ID)
+	if subsErr != nil {
+		logger.Error("Failed to get channel subscriptions from Redis", zap.Error(subsErr), zap.String("channel_id", c.ID))
+	} else {
+		// Check if there are subscribers on other instances
+		hasRemoteSubscribers := false
+		for _, socketID := range allSubscribers {
+			instanceID, instanceErr := a.redisClient.GetConnectionInstance(a.AppID, socketID)
+			if instanceErr == nil && instanceID != a.redisClient.GetInstanceID() {
+				hasRemoteSubscribers = true
+				break
+			}
+		}
+
+		// Publish to Redis Pub/Sub if there are remote subscribers
+		if hasRemoteSubscribers {
+			eventData, marshalErr := event.Data.MarshalJSON()
+			if marshalErr != nil {
+				fanoutErr = marshalErr
+				logger.Error("Failed to marshal event data", zap.Error(marshalErr))
+			} else {
+				var eventPayload interface{}
+				if unmarshalErr := json.Unmarshal(eventData, &eventPayload); unmarshalErr != nil {
+					fanoutErr = unmarshalErr
+					logger.Error("Failed to unmarshal event data", zap.Error(unmarshalErr))
 				} else {
-					var eventPayload interface{}
-					if unmarshalErr := json.Unmarshal(eventData, &eventPayload); unmarshalErr != nil {
-						logger.Error("Failed to unmarshal event data", zap.Error(unmarshalErr))
+					eventMsg := redis.EventMessage{
+						Event:    event.Event,
+						Channel:  event.Channel,
+						Data:     eventPayload,
+						IgnoreID: ignore,
+					}
+					if pubErr := a.redisClient.PublishEvent(a.AppID, c.ID, eventMsg); pubErr != nil {
+						fanoutErr = pubErr
+						logger.Error("Failed to publish event to Redis Pub/Sub", zap.Error(pubErr), zap.String("channel_id", c.ID))
 					} else {
-						eventMsg := redis.EventMessage{
-							Event:    event.Event,
-							Channel:  event.Channel,
-							Data:     eventPayload,
-							IgnoreID: ignore,
-						}
-						if pubErr := a.redisClient.PublishEvent(a.AppID, c.ID, eventMsg); pubErr != nil {
-							logger.Error("Failed to publish event to Redis Pub/Sub", zap.Error(pubErr), zap.String("channel_id", c.ID))
-						}
+						remoteFanout = true
 					}
 				}
 			}
 		}
 	}
 
+	a.recordPublish(c, event, ignore, err, allSubscribers, subsErr, fanoutErr, remoteFanout)
 	return err
+}
+
+const (
+	maxPublishPreviewRunes = 180
+	maxRecordedSockets     = 50
+)
+
+// recordPublish stores one telemetry message for a publish attempt.
+func (a *Application) recordPublish(
+	c *channel.Channel,
+	event events.Raw,
+	ignore string,
+	publishErr error,
+	allSubscribers []string,
+	subsErr, fanoutErr error,
+	remoteFanout bool,
+) {
+	subs := c.Subscriptions()
+	allLocal := make([]string, 0, len(subs))
+	delivered := make([]string, 0, len(subs))
+	for _, sub := range subs {
+		socketID := sub.Connection.SocketID
+		allLocal = append(allLocal, socketID)
+		if socketID != ignore {
+			delivered = append(delivered, socketID)
+		}
+	}
+	sort.Strings(delivered)
+
+	localSet := make(map[string]struct{}, len(allLocal))
+	for _, socketID := range allLocal {
+		localSet[socketID] = struct{}{}
+	}
+	remoteCount := 0
+	if subsErr == nil {
+		for _, socketID := range allSubscribers {
+			if _, ok := localSet[socketID]; !ok {
+				remoteCount++
+			}
+		}
+	}
+
+	source := "api"
+	if utils.IsClientEvent(event.Event) {
+		source = "client"
+	}
+
+	a.redisClient.RecordMessage(redis.RecordedMessage{
+		Timestamp:    time.Now().UTC(),
+		AppID:        a.AppID,
+		Channel:      c.ID,
+		Event:        event.Event,
+		Source:       source,
+		InstanceID:   a.redisClient.GetInstanceID(),
+		LocalSockets: copyLimit(delivered, maxRecordedSockets),
+		LocalCount:   len(delivered),
+		RemoteCount:  remoteCount,
+		RemoteFanout: remoteFanout,
+		OK:           publishErr == nil && subsErr == nil && fanoutErr == nil,
+		Error:        joinErrors(publishErr, subsErr, fanoutErr),
+		Preview:      eventPreview(event.Data),
+	})
+}
+
+func eventPreview(data json.RawMessage) string {
+	if len(data) == 0 {
+		return ""
+	}
+	return truncateRunes(strings.TrimSpace(string(data)), maxPublishPreviewRunes)
+}
+
+func copyLimit(ids []string, limit int) []string {
+	n := len(ids)
+	if n > limit {
+		n = limit
+	}
+	out := make([]string, n)
+	copy(out, ids[:n])
+	return out
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 || s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen])
+}
+
+func joinErrors(errs ...error) string {
+	parts := make([]string, 0, len(errs))
+	for _, err := range errs {
+		if err != nil {
+			parts = append(parts, err.Error())
+		}
+	}
+	return strings.Join(parts, "; ")
 }
 
 // Unsubscribe unsubscribe the given connection from the channel
