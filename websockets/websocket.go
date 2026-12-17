@@ -6,8 +6,10 @@ package websockets
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -192,14 +194,26 @@ func emitPeerError(err *websocketError, peer *connection.Connection) {
 }
 
 func handleError(peer *connection.Connection, sessionID string, application *app.Application, err error) {
+	if normalDisconnect(err) {
+		logger.Debug("Websocket closed", zap.Error(err), zap.String("socket_id", sessionID), zap.String("app_id", application.AppID))
+		return
+	}
 	logger.Error("Websocket error", zap.Error(err), zap.String("socket_id", sessionID), zap.String("app_id", application.AppID))
-	if err == io.EOF {
-		return
-	}
-	if _, ok := err.(*websocket.CloseError); ok {
-		return
-	}
 	emitPeerError(reconnectImmediately, peer)
+}
+
+// normalDisconnect reports a client that left: a close frame, a dropped TCP
+// connection, or the read deadline firing because the peer stopped answering.
+func normalDisconnect(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func onOpen(conn *websocket.Conn, r *http.Request, sessionID string, application *app.Application) *websocketError {

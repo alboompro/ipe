@@ -6,6 +6,8 @@ package websockets
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -955,5 +957,30 @@ func TestWebSocket_ConnectionClose_EOF(t *testing.T) {
 	_, err = app.FindConnection(socketID)
 	if err == nil {
 		t.Error("Connection should be removed after EOF")
+	}
+}
+
+type timeoutNetError struct{}
+
+func (timeoutNetError) Error() string   { return "i/o timeout" }
+func (timeoutNetError) Timeout() bool   { return true }
+func (timeoutNetError) Temporary() bool { return true }
+
+func TestNormalDisconnect(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		normal bool
+	}{
+		{name: "eof", err: io.EOF, normal: true},
+		{name: "unexpected eof", err: io.ErrUnexpectedEOF, normal: true},
+		{name: "close 1006", err: &websocket.CloseError{Code: websocket.CloseAbnormalClosure, Text: "unexpected EOF"}, normal: true},
+		{name: "read deadline", err: timeoutNetError{}, normal: true},
+		{name: "other", err: errors.New("write failed"), normal: false},
+	}
+	for _, tc := range cases {
+		if got := normalDisconnect(tc.err); got != tc.normal {
+			t.Errorf("%s: normalDisconnect() = %v, want %v", tc.name, got, tc.normal)
+		}
 	}
 }

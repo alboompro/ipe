@@ -160,8 +160,7 @@ func (a *Application) TriggerMemberRemovedHook(c *channel.Channel, s *subscripti
 
 func triggerHook(ctx context.Context, a *Application, event hookEvent) error {
 	if !a.WebHooks {
-		logger.Info("Webhooks not enabled", zap.String("app_name", a.Name), zap.String("app_id", a.AppID))
-		return fmt.Errorf("webhooks are not enabled for app: %s", a.Name)
+		return nil
 	}
 
 	done := make(chan bool)
