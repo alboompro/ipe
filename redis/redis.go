@@ -422,16 +422,22 @@ func (c *Client) PublishEvent(appID, channelID string, event EventMessage) error
 // not leave a connection or goroutine behind.
 type EventSubscription struct {
 	pubsub *redisv9.PubSub
-	msgs   <-chan *redisv9.Message
+	msgs   chan *redisv9.Message
+
+	mu      sync.Mutex
+	waiters map[string]chan struct{}
 }
 
 // ListenEvents opens the shared Pub/Sub connection for this process.
 func (c *Client) ListenEvents() *EventSubscription {
 	pubsub := c.rdb.Subscribe(c.ctx)
-	return &EventSubscription{
-		pubsub: pubsub,
-		msgs:   pubsub.Channel(redisv9.WithChannelSize(256)),
+	sub := &EventSubscription{
+		pubsub:  pubsub,
+		msgs:    make(chan *redisv9.Message, 256),
+		waiters: make(map[string]chan struct{}),
 	}
+	go sub.read(pubsub.ChannelWithSubscriptions(redisv9.WithChannelSize(256)))
+	return sub
 }
 
 // Messages returns the stream of events for every channel passed to Watch.
@@ -439,12 +445,76 @@ func (s *EventSubscription) Messages() <-chan *redisv9.Message {
 	return s.msgs
 }
 
+func (s *EventSubscription) read(incoming <-chan interface{}) {
+	defer close(s.msgs)
+
+	for v := range incoming {
+		switch msg := v.(type) {
+		case *redisv9.Message:
+			select {
+			case s.msgs <- msg:
+			default:
+			}
+		case *redisv9.Subscription:
+			s.notify(msg.Kind, msg.Channel)
+		}
+	}
+}
+
+// notify wakes the Watch or Unwatch waiting on this Redis control reply.
+func (s *EventSubscription) notify(kind, channel string) {
+	s.mu.Lock()
+	done, ok := s.waiters[waiterKey(kind, channel)]
+	if ok {
+		delete(s.waiters, waiterKey(kind, channel))
+	}
+	s.mu.Unlock()
+	if ok {
+		close(done)
+	}
+}
+
+func waiterKey(kind, channel string) string {
+	return kind + "\x00" + channel
+}
+
+func (s *EventSubscription) arm(kind, channel string) chan struct{} {
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.waiters[waiterKey(kind, channel)] = done
+	s.mu.Unlock()
+	return done
+}
+
+func (s *EventSubscription) disarm(kind, channel string) {
+	s.mu.Lock()
+	delete(s.waiters, waiterKey(kind, channel))
+	s.mu.Unlock()
+}
+
+func waitConfirm(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Watch starts delivering events published to the given channel.
+// It returns after Redis confirms the subscription.
 func (s *EventSubscription) Watch(appID, channelID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := s.pubsub.Subscribe(ctx, EventChannel(appID, channelID)); err != nil {
+	name := EventChannel(appID, channelID)
+	done := s.arm("subscribe", name)
+	defer s.disarm("subscribe", name)
+
+	if err := s.pubsub.Subscribe(ctx, name); err != nil {
+		return fmt.Errorf("failed to watch channel events: %w", err)
+	}
+	if err := waitConfirm(ctx, done); err != nil {
 		return fmt.Errorf("failed to watch channel events: %w", err)
 	}
 	logger.Debug("Watching channel events", zap.String("app_id", appID), zap.String("channel_id", channelID))
@@ -452,11 +522,19 @@ func (s *EventSubscription) Watch(appID, channelID string) error {
 }
 
 // Unwatch stops delivering events for the given channel and drops it from the Redis subscription.
+// It returns only after Redis confirms the unsubscribe, so a later publish is not delivered here.
 func (s *EventSubscription) Unwatch(appID, channelID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := s.pubsub.Unsubscribe(ctx, EventChannel(appID, channelID)); err != nil {
+	name := EventChannel(appID, channelID)
+	done := s.arm("unsubscribe", name)
+	defer s.disarm("unsubscribe", name)
+
+	if err := s.pubsub.Unsubscribe(ctx, name); err != nil {
+		return fmt.Errorf("failed to unwatch channel events: %w", err)
+	}
+	if err := waitConfirm(ctx, done); err != nil {
 		return fmt.Errorf("failed to unwatch channel events: %w", err)
 	}
 	logger.Debug("Unwatched channel events", zap.String("app_id", appID), zap.String("channel_id", channelID))

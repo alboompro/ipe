@@ -6,6 +6,7 @@ package redis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
@@ -566,6 +567,54 @@ func containsString(items []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestPublishEventStopsAfterUnwatch(t *testing.T) {
+	client, err := newMiniClient(t)
+	if err != nil {
+		t.Fatalf("failed to create redis client: %v", err)
+	}
+	defer client.Close()
+
+	appID := "pubsub-" + uuid.NewString()
+	channelID := "channel-" + uuid.NewString()
+	sub := client.ListenEvents()
+	defer sub.Close()
+
+	if err := sub.Watch(appID, channelID); err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+
+	event := EventMessage{Event: "test-event", Channel: channelID, Data: map[string]interface{}{"message": "hello"}}
+	if err := client.PublishEvent(appID, channelID, event); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	select {
+	case msg := <-sub.Messages():
+		var received EventMessage
+		if err := json.Unmarshal([]byte(msg.Payload), &received); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if received.Event != event.Event {
+			t.Fatalf("event = %q, want %q", received.Event, event.Event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for published event")
+	}
+
+	if err := sub.Unwatch(appID, channelID); err != nil {
+		t.Fatalf("unwatch: %v", err)
+	}
+	if err := client.PublishEvent(appID, channelID, event); err != nil {
+		t.Fatalf("publish after unwatch: %v", err)
+	}
+
+	select {
+	case msg := <-sub.Messages():
+		t.Fatalf("received event after unwatch: %s", msg.Payload)
+	case <-time.After(200 * time.Millisecond):
+	}
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, cond func() (bool, error)) {
