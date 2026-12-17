@@ -49,11 +49,11 @@ type App struct {
 
 // Overview is the cluster snapshot for the panel home.
 type Overview struct {
-	InstanceID         string      `json:"instance_id"`
-	Apps               []AppStat   `json:"apps"`
-	MessagesLastMinute int         `json:"messages_last_minute"`
-	ErrorsLastMinute   int         `json:"errors_last_minute"`
-	Dropped            int64       `json:"dropped"`
+	InstanceID         string    `json:"instance_id"`
+	Apps               []AppStat `json:"apps"`
+	MessagesLastMinute int       `json:"messages_last_minute"`
+	ErrorsLastMinute   int       `json:"errors_last_minute"`
+	Dropped            int64     `json:"dropped"`
 }
 
 // AppStat counts open channels and connections for one application.
